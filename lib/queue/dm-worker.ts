@@ -91,6 +91,24 @@ const FOLLOW_RECHECK_TOTAL_MS = FOLLOW_RECHECK_DELAYS_MS.reduce(
   0
 );
 
+// Once the re-checks above run out, people often go and follow, then wait for
+// the link instead of tapping again. Instagram sends no event for a follow, so
+// keep looking for about two hours, often at first, and tell them to tap again
+// as soon as the follow shows up. Each delay counts from the previous check.
+const FOLLOW_WATCH_DELAYS_MS = (
+  process.env.FOLLOW_WATCH_DELAYS_MS ??
+  "30000,30000,60000,60000,120000,180000,300000,600000,900000,1500000,3600000"
+)
+  .split(",")
+  .map(Number)
+  .filter((ms) => ms > 0);
+const FOLLOW_WATCH_TOTAL_MS = FOLLOW_WATCH_DELAYS_MS.reduce(
+  (total, ms) => total + ms,
+  0
+);
+const DEFAULT_FOLLOW_DETECTED_MESSAGE =
+  "Já vi que começaste a seguir a página, obrigada! 🤎\n\nAgora toca outra vez no botão aqui em baixo para receberes o teu presente. 🎁";
+
 /**
  * Sends Meta answered with an error but may well have delivered anyway.
  *
@@ -1059,6 +1077,48 @@ async function sendFollowRecheckAck({
   }
 }
 
+async function queueFollowWatch(
+  data: ProcessPostbackJob,
+  automationId: string,
+  attempt: number
+): Promise<void> {
+  const delay = FOLLOW_WATCH_DELAYS_MS[attempt - 1];
+  if (!delay) return;
+  await getDMQueue().add(
+    POSTBACK_JOB_NAME,
+    { ...data, followWatchAttempt: attempt },
+    {
+      delay,
+      jobId: `follow_watch_${automationId}_${data.userId}_${attempt}_${Date.now()}`,
+    }
+  );
+}
+
+// Starts one watch per person and campaign; further rejected taps while it is
+// running do not add another. Best-effort: the prompt has already been sent.
+async function startFollowWatch(
+  data: ProcessPostbackJob,
+  automationId: string
+): Promise<void> {
+  if (FOLLOW_WATCH_DELAYS_MS.length === 0) return;
+  try {
+    const first = await getRedisConnection().set(
+      `follow_watch:${automationId}:${data.userId}`,
+      "1",
+      "PX",
+      FOLLOW_WATCH_TOTAL_MS,
+      "NX"
+    );
+    if (first !== "OK") return;
+    await queueFollowWatch(data, automationId, 1);
+  } catch (error) {
+    console.log(
+      "[DM Worker] Failed to start follow watch:",
+      formatError(error),
+    );
+  }
+}
+
 /**
  * Deliver the reveal message after a user taps an opening DM's button.
  * The postback payload is `reveal:<automationId>`; the sender is the user's
@@ -1141,6 +1201,56 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
       job.data.mid ?? job.id ?? payload,
     ]))
     .digest("hex");
+
+  // Watching for a follow after a rejected tap. This never delivers the link:
+  // it only tells the person to tap again, and stops once they got the link.
+  if (job.data.followWatchAttempt) {
+    if (!automation.requireFollow) return;
+    const reveal = await prisma.dmLog.findUnique({
+      where: {
+        automationId_commentId: {
+          automationId: automation.id,
+          commentId: dedupeId,
+        },
+      },
+    });
+    if (reveal?.status === "SENT" || reveal?.dmDeliveryUnconfirmed) return;
+
+    const follows = await getUserFollowStatus({
+      context: accessToken,
+      recipientId: userId,
+    });
+    if (follows !== true) {
+      await queueFollowWatch(
+        job.data,
+        automation.id,
+        job.data.followWatchAttempt + 1
+      );
+      return;
+    }
+    try {
+      await sendPostbackOnce({
+        operationId: `${operationId}:follow-detected`,
+        send: () =>
+          sendDirectMessageWithButton({
+            context: accessToken,
+            instagramAccountId: automation.instagramAccount.instagramId,
+            userId,
+            text:
+              process.env.FOLLOW_DETECTED_MESSAGE?.trim() ||
+              DEFAULT_FOLLOW_DETECTED_MESSAGE,
+            buttonTitle: automation.followPromptButtonLabel || "i'm following",
+            payload: `followcheck:${automation.id}`,
+          }),
+      });
+    } catch (error) {
+      console.log(
+        "[DM Worker] Failed to send follow-detected message:",
+        formatError(error),
+      );
+    }
+    return;
+  }
 
   // Follow-gate: before revealing the link, verify the user follows. On a
   // `followcheck:` tap a non-follower gets the prompt again (no quota spent);
@@ -1255,6 +1365,7 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
           formatError(error),
         );
       }
+      if (!fromOpeningDm) await startFollowWatch(job.data, automation.id);
       return;
     }
   }
