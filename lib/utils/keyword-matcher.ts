@@ -156,6 +156,36 @@ export function foldDiacritics(text: string): string {
 }
 
 /**
+ * Collapse runs of the same Latin letter, so typing slips and stretched words
+ * ("qquero", "querooo") compare equal to the word itself ("quero"). Digits are
+ * left alone: "100" and "10" are different keywords.
+ */
+function collapseRepeatedLetters(value: string): string {
+  return value.replace(/(\p{Script=Latin})\1+/giu, "$1");
+}
+
+// Short words lose too much when collapsed ("see" becomes "se"), so they are
+// compared only as typed.
+const MIN_COLLAPSED_KEYWORD_LENGTH = 4;
+
+/** Whole-word or partial comparison of already cleaned text. */
+function containsKeyword(
+  text: string,
+  keyword: string,
+  wholeWordMatch: boolean
+): boolean {
+  if (!wholeWordMatch) return text.includes(keyword);
+  const escapedKeyword = keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // Unicode-aware "whole word": the keyword must not be flanked by another
+  // letter or number. Lookarounds replace ASCII `\b`, which never fires
+  // between two non-Latin characters.
+  return new RegExp(
+    `(?<![\\p{L}\\p{N}])${escapedKeyword}(?![\\p{L}\\p{N}])`,
+    "iu"
+  ).test(text);
+}
+
+/**
  * Check if a comment text matches any of the given keywords.
  *
  * Both sides are stripped of special characters and folded for Latin
@@ -202,25 +232,21 @@ export function matchKeywords(
       ? foldNumericHomoglyphs(cleanedKeyword)
       : cleanedKeyword;
 
-    if (wholeWordMatch) {
-      const escapedKeyword = compareKeyword.replace(
-        /[.*+?^${}()|[\]\\]/g,
-        "\\$&"
-      );
-      // Unicode-aware "whole word": the keyword must not be flanked by another
-      // letter or number. Lookarounds replace ASCII `\b`, which never fires
-      // between two non-Latin characters.
-      const regex = new RegExp(
-        `(?<![\\p{L}\\p{N}])${escapedKeyword}(?![\\p{L}\\p{N}])`,
-        "iu"
-      );
-      if (regex.test(compareText)) {
-        return { matched: true, matchedKeyword: keyword };
-      }
-    } else {
-      if (compareText.includes(compareKeyword)) {
-        return { matched: true, matchedKeyword: keyword };
-      }
+    if (containsKeyword(compareText, compareKeyword, wholeWordMatch)) {
+      return { matched: true, matchedKeyword: keyword };
+    }
+
+    const collapsedKeyword = collapseRepeatedLetters(compareKeyword);
+    if (
+      !numericLike &&
+      collapsedKeyword.length >= MIN_COLLAPSED_KEYWORD_LENGTH &&
+      containsKeyword(
+        collapseRepeatedLetters(compareText),
+        collapsedKeyword,
+        wholeWordMatch
+      )
+    ) {
+      return { matched: true, matchedKeyword: keyword };
     }
   }
 
