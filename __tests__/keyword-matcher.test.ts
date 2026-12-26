@@ -301,3 +301,18 @@ describe("matchKeywords — diacritics", () => {
     expect(matchKeywords("иод", ["йод"], true).matched).toBe(false);
   });
 });
+
+describe("repeated letters", () => {
+  const keywords = ["quero", "uma", "presente", "kero", "queroo", "ebook"];
+  it.each(["eu qquero", "Querooooo!!", "QQUERO 😍", "kerooo", "presentee", "ebok"])(
+    "matches %s",
+    (text) => expect(matchKeywords(text, keywords).matched).toBe(true)
+  );
+  it.each(["querosene", "alguma coisa", "lindo vídeo"])("ignores %s", (text) =>
+    expect(matchKeywords(text, keywords).matched).toBe(false)
+  );
+  it("keeps numbers exact", () => {
+    expect(matchKeywords("10", ["100"]).matched).toBe(false);
+    expect(matchKeywords("1000", ["100"]).matched).toBe(false);
+  });
+});

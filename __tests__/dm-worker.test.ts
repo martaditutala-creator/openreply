@@ -2072,6 +2072,89 @@ describe("DM Worker — follow re-check acknowledgement", () => {
   });
 });
 
+describe("DM Worker — follow watch after a rejected tap", () => {
+  const gated = {
+    ...mockAutomation,
+    requireFollow: true,
+    followPromptButtonLabel: "Já sigo",
+    trackedLinks: [],
+  };
+  const tap = {
+    instagramAccountId: "ig_456",
+    userId: "commenter_999",
+    payload: "followcheck:auto_789",
+    mid: "m1",
+    followRecheck: true,
+    followRecheckAttempt: 2,
+  };
+  const mockRedisSet = vi.fn();
+
+  beforeEach(() => {
+    mockRedisSet.mockReset().mockResolvedValue("OK");
+    vi.mocked(getRedisConnection).mockReturnValue({ set: mockRedisSet } as never);
+    mockPrisma.automation.findFirst.mockResolvedValue(gated);
+    mockPrisma.dmLog.findUnique.mockResolvedValue(null);
+    mockGetUserFollowStatus.mockResolvedValue(false);
+  });
+
+  it("starts watching once the last re-check still finds no follow", async () => {
+    await getProcessor()(createMockPostbackJob(tap));
+    expect(mockSendDirectMessageWithButton).toHaveBeenCalledTimes(1);
+    expect(mockQueueAdd).toHaveBeenCalledWith(
+      "process-postback",
+      expect.objectContaining({ followWatchAttempt: 1 }),
+      expect.objectContaining({ delay: 30000 })
+    );
+  });
+
+  it("runs a single watch per person", async () => {
+    mockRedisSet.mockResolvedValue(null);
+    await getProcessor()(createMockPostbackJob(tap));
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+  });
+
+  it("tells a new follower to tap again, without delivering the link", async () => {
+    mockGetUserFollowStatus.mockResolvedValue(true);
+    await getProcessor()(createMockPostbackJob({ ...tap, followWatchAttempt: 3 }));
+    expect(mockSendDirectMessageWithButton).toHaveBeenCalledWith(
+      META_AUTH,
+      "ig_456",
+      "commenter_999",
+      expect.stringContaining("toca outra vez"),
+      "Já sigo",
+      "followcheck:auto_789"
+    );
+    expect(mockSendDirectMessage).not.toHaveBeenCalled();
+    expect(mockSendDirectMessageWithLinkButton).not.toHaveBeenCalled();
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+  });
+
+  it.each([false, null])("keeps watching silently while follow is %s", async (status) => {
+    mockGetUserFollowStatus.mockResolvedValue(status);
+    await getProcessor()(createMockPostbackJob({ ...tap, followWatchAttempt: 1 }));
+    expect(mockQueueAdd).toHaveBeenCalledWith(
+      "process-postback",
+      expect.objectContaining({ followWatchAttempt: 2 }),
+      expect.anything()
+    );
+    expect(mockSendDirectMessageWithButton).not.toHaveBeenCalled();
+  });
+
+  it("stops after the last check", async () => {
+    await getProcessor()(createMockPostbackJob({ ...tap, followWatchAttempt: 11 }));
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+    expect(mockSendDirectMessageWithButton).not.toHaveBeenCalled();
+  });
+
+  it("stops once the link was delivered", async () => {
+    mockPrisma.dmLog.findUnique.mockResolvedValue({ status: "SENT" });
+    mockGetUserFollowStatus.mockResolvedValue(true);
+    await getProcessor()(createMockPostbackJob({ ...tap, followWatchAttempt: 2 }));
+    expect(mockSendDirectMessageWithButton).not.toHaveBeenCalled();
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+  });
+});
+
 describe("ambiguous Meta sends and durable comment claims", () => {
   const withLinks = { ...mockAutomation, trackedLinks: [{ slug: "resource", label: null, destinationUrl: "https://example.com" }] };
 
